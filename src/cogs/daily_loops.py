@@ -108,7 +108,7 @@ class DailyLoops(Cog):
         if await VariationsAPI.get_variations_links():
             embed = discord.Embed(
                 title="Sembrano non esserci variazioni per domani...",
-                description="Controlla manualmente [nel sito](https://www.ispascalcomandini.it/variazioni-orario-istituto-tecnico-tecnologico/2017/09/15/) per sicurezza!",
+                description="Controlla manualmente [nel sito](https://www.ispascalcomandini.it/pagine/variazioni-orario-istituto-tecnico-tecnologico-1) per sicurezza!",
                 color=discord.Color.red()
             )
 

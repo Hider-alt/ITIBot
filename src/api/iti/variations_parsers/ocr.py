@@ -147,7 +147,7 @@ class OCRParser(PDFParser):
             chars = list(name)
 
             if chars[1] in replacements:
-                chars[1] = replacements[1]
+                chars[1] = replacements[chars[1]]
 
             return ''.join(chars)
 

@@ -1,7 +1,25 @@
-from discord import TextChannel, utils, Role
+from discord import TextChannel, utils, Role, guild
 
 fetched_channels = []
 fetched_roles = []
+
+
+# TODO: Temp patch
+
+_orig_fetch_channels = guild.Guild.fetch_channels
+
+
+async def _safe_fetch_channels(self):
+    data = await self._state.http.get_all_guild_channels(self.id)
+    channels = []
+    for d in data:
+        factory, _ = guild._guild_channel_factory(d['type'])
+        if factory is not None:
+            channels.append(factory(guild=self, state=self._state, data=d))
+    return channels
+guild.Guild.fetch_channels = _safe_fetch_channels
+
+# End patch
 
 
 async def delete_last_message(channel: TextChannel) -> None:

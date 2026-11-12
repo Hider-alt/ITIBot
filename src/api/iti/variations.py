@@ -1,5 +1,6 @@
 import datetime
 import re
+import traceback
 
 from bs4 import BeautifulSoup
 
@@ -130,6 +131,8 @@ class VariationsAPI(ITIAPI):
                     return variations
             except Exception as e:
                 print(f"Error parsing with {parser.__class__.__name__}: {e}")
+                print("Traceback:")
+                traceback.print_exc()
 
         print("All methods failed to parse the PDF.")
         return None

@@ -82,6 +82,7 @@ class ITIBot(Bot):
         print("-- Setup complete --")
 
     async def on_ready(self):
+        self.guild = self.get_guild(self.guild_id.id)
         print(f'-- Logged in as {self.user} (ID: {self.user.id}) --')
 
         # Sync Slash Commands with Discord

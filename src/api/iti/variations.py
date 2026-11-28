@@ -73,9 +73,6 @@ class VariationsAPI(ITIAPI):
 
             try:
                 pdf = await ITIAPI._download_pdf(link)
-                if pdf is None:
-                    print(f"Failed to download PDF from {link}")
-                    continue
 
                 pdf_variations = await VariationsAPI.__parse_pdf(pdf)
                 if not pdf_variations:

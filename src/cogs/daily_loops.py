@@ -41,11 +41,13 @@ class DailyLoops(Cog):
                 print("Stopping Variations Sent Check")
                 self.check_variations_sent.stop()
 
-        elif not self.check_variations.is_running():
+            return
+
+        if not self.check_variations.is_running():
             print(f"Starting Variations Check ({now})")
             self.check_variations.start()
 
-        elif not self.check_variations_sent.is_running():
+        if not self.check_variations_sent.is_running():
             print(f"Starting Variations Sent Check ({now})")
             self.check_variations_sent.start()
 

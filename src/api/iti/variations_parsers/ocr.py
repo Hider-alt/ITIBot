@@ -1,123 +1,196 @@
-import gc
-import traceback
-from datetime import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
-import pandas as pd
-from paddleocr import TableRecognitionPipelineV2
+from bs4 import BeautifulSoup
 
 from src.api.iti.variations_parsers._parser_ import PDFParser
 from src.models.variation import Variation
-from src.utils.os_utils import clear_folder
 from src.utils.pdf_utils import save_pdf
 from src.utils.utils import to_thread
 
+_WORKER_SCRIPT = Path(__file__).with_name("ocr_worker.py")
+_RESULT_PREFIX = "OCR_WORKER_RESULT:"
+_TMP_DIR = Path("assets/tmp-ocr")
+_WORKER_TIMEOUT_SECONDS = 180
+
 
 class OCRParser(PDFParser):
-    _pipeline = None
-
     def __init__(self):
         super().__init__()
         self.__required_headers = {'Ora', 'Classe', 'Aula', 'Docente assente', 'Sostituto 1', 'Sostituto 2', 'Note'}
-
-    @staticmethod
-    def _get_pipeline():
-        if OCRParser._pipeline is None:
-            try:
-                OCRParser._pipeline = TableRecognitionPipelineV2(
-                    text_detection_model_name="PP-OCRv5_server_det",
-                    text_recognition_model_name="PP-OCRv5_server_rec",
-                    use_doc_orientation_classify=True,
-                    use_doc_unwarping=False
-                )
-            except Exception as e:
-                print(f"Error initializing OCR pipeline: {e}")
-                traceback.print_exc()
-                raise e
-        return OCRParser._pipeline
+        self.__required_headers_lower = {header.lower() for header in self.__required_headers}
 
     async def _try_all_rotation_parsing(self, pdf: bytes) -> list[Variation] | None:
         return await self._parse(pdf)
 
     @to_thread
     def _parse(self, pdf: bytes) -> list[Variation] | None:
-        now = datetime.now()
-        pdf_path = f'assets/tmp-ocr/{now.timestamp()}.pdf'
+        _TMP_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=_TMP_DIR, suffix=".pdf", delete=False) as tmp_pdf:
+            pdf_path = tmp_pdf.name
 
-        save_pdf(pdf, pdf_path)
+        try:
+            save_pdf(pdf, pdf_path)
+            tables_html = self._run_worker(pdf_path)
+        finally:
+            try:
+                os.remove(pdf_path)
+            except OSError:
+                pass
 
-        xlsx_files = self._convert_pdf_to_xlsx(pdf_path)
+        return self._parse_tables_html(tables_html)
 
-        df = self.__get_dataframe_from_xlsx(*xlsx_files)
+    @staticmethod
+    def _run_worker(pdf_path: str) -> list[str]:
+        """
+        Runs OCR in a short-lived subprocess so the OS reclaims all Paddle/oneDNN RAM when it exits.
+        """
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env.setdefault("OMP_NUM_THREADS", "1")
+        env.setdefault("MKL_NUM_THREADS", "1")
+        env.setdefault("FLAGS_use_mkldnn", "0")
+        env.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "0")
 
-        if not self.__check_headers(df):
-            clear_folder('assets/tmp-ocr')
+        proc = subprocess.run(
+            [sys.executable, str(_WORKER_SCRIPT), pdf_path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=_WORKER_TIMEOUT_SECONDS,
+        )
+
+        if proc.returncode != 0:
+            stderr_tail = (proc.stderr or "").strip()[-2000:]
+            raise RuntimeError(f"OCR worker failed with exit code {proc.returncode}: {stderr_tail}")
+
+        for line in reversed(proc.stdout.splitlines()):
+            if line.startswith(_RESULT_PREFIX):
+                data = json.loads(line[len(_RESULT_PREFIX):])
+                return data.get("tables_html", [])
+
+        stderr_tail = (proc.stderr or "").strip()[-1000:]
+        raise RuntimeError(f"OCR worker did not emit a result payload. stderr: {stderr_tail}")
+
+    def _parse_tables_html(self, tables_html: list[str]) -> list[Variation] | None:
+        if not tables_html:
             return None
 
-        variations = self.__parse_dataframe(df)
+        variations: list[Variation] = []
+        found_valid_header = False
+        active_col_spans: dict[str, tuple[int, int]] | None = None
+        active_width: int | None = None
 
-        clear_folder('assets/tmp-ocr')
+        for html in tables_html:
+            grid = self.__html_table_to_grid(html)
+            if not grid:
+                continue
 
-        gc.collect()
+            header_idx, col_spans = self.__find_header_row(grid)
+            if header_idx is not None and col_spans is not None:
+                found_valid_header = True
+                active_col_spans = col_spans
+                active_width = len(grid[header_idx])
+                data_rows = grid[header_idx + 1:]
+            elif active_col_spans is not None and active_width is not None and len(grid[0]) == active_width:
+                data_rows = grid
+            else:
+                continue
+
+            variations.extend(self.__parse_rows(data_rows, active_col_spans))
+
+        if not found_valid_header:
+            return None
+
         return variations
 
-    def _convert_pdf_to_xlsx(self, pdf_path: str) -> tuple[str, ...]:
+    @staticmethod
+    def __html_table_to_grid(html: str) -> list[list[str]]:
         """
-        Converts a PDF file into one or more XLSX files using OCR.
-
-        :param pdf_path: Path to the PDF file to be converted.
-        :return: A tuple containing the paths to the generated XLSX files (one for each page).
+        Expands an HTML table (including colspan/rowspan) into a rectangular 2D list of strings.
         """
+        soup = BeautifulSoup(html, "html.parser")
+        tr_elements = soup.find_all("tr")
+        if not tr_elements:
+            return []
 
-        def get_file_name(path: str) -> str:
-            """
-            Extracts the file name from the given path.
-            """
-            return Path(path).stem
+        rows: list[dict[int, str]] = []
+        pending_rowspans: dict[tuple[int, int], str] = {}
+        max_cols = 0
 
-        prediction = self._get_pipeline().predict(input=pdf_path)
+        for r_idx, tr in enumerate(tr_elements):
+            row_map: dict[int, str] = {}
+            c_idx = 0
 
-        xlsx_files = []
-        for i, page in enumerate(prediction):
-            xlsx_path = f'assets/tmp-ocr/{get_file_name(pdf_path)}_page_{i + 1}.xlsx'
-            page.save_to_xlsx(xlsx_path)
+            while (r_idx, c_idx) in pending_rowspans:
+                row_map[c_idx] = pending_rowspans.pop((r_idx, c_idx))
+                c_idx += 1
 
-            xlsx_files.append(xlsx_path)
+            for cell in tr.find_all(["td", "th"]):
+                while c_idx in row_map or (r_idx, c_idx) in pending_rowspans:
+                    if (r_idx, c_idx) in pending_rowspans:
+                        row_map[c_idx] = pending_rowspans.pop((r_idx, c_idx))
+                    c_idx += 1
 
-        return tuple(xlsx_files)
+                text = cell.get_text(" ", strip=True)
+                try:
+                    colspan = max(1, int(cell.get("colspan", 1)))
+                except (TypeError, ValueError):
+                    colspan = 1
+                try:
+                    rowspan = max(1, int(cell.get("rowspan", 1)))
+                except (TypeError, ValueError):
+                    rowspan = 1
+
+                for dc in range(colspan):
+                    col = c_idx + dc
+                    row_map[col] = text if dc == 0 else ""
+                    for dr in range(1, rowspan):
+                        pending_rowspans[(r_idx + dr, col)] = text if dc == 0 else ""
+
+                c_idx += colspan
+
+            if row_map:
+                max_cols = max(max_cols, max(row_map.keys()) + 1)
+            rows.append(row_map)
+
+        return [[row_map.get(c, "") for c in range(max_cols)] for row_map in rows]
+
+    def __find_header_row(self, grid: list[list[str]]) -> tuple[int | None, dict[str, tuple[int, int]] | None]:
+        """
+        Finds the header row containing all required headers and maps each header name
+        to a [start, end) column range so empty phantom columns (e.g. between Note and Firma) are merged.
+        """
+        for idx, row in enumerate(grid):
+            normalized = [cell.strip().lower() for cell in row]
+            if not self.__required_headers_lower.issubset(set(normalized)):
+                continue
+
+            non_empty_indices = [i for i, val in enumerate(normalized) if val]
+            col_spans: dict[str, tuple[int, int]] = {}
+            for pos, start_col in enumerate(non_empty_indices):
+                end_col = non_empty_indices[pos + 1] if pos + 1 < len(non_empty_indices) else len(row)
+                header_name = normalized[start_col]
+                if header_name not in col_spans:
+                    col_spans[header_name] = (start_col, end_col)
+
+            return idx, col_spans
+
+        return None, None
 
     @staticmethod
-    def __get_dataframe_from_xlsx(*xlsx_files: str):
-        """
-        Reads the content of one or more XLSX files and returns a DataFrame.
+    def __get_cell(row: list[str], col_spans: dict[str, tuple[int, int]], header_key: str) -> str:
+        start, end = col_spans[header_key]
+        parts = [row[c].strip() for c in range(start, min(end, len(row))) if row[c].strip()]
+        return " ".join(parts)
 
-        :param xlsx_files: Paths to the XLSX files.
-        :return: A DataFrame containing the data from the XLSX files.
-        """
-
-        dataframes = [pd.read_excel(file) for file in xlsx_files]
-        return pd.concat(dataframes, ignore_index=True)
-
-    def __check_headers(self, df: pd.DataFrame) -> bool:
-        """
-        Checks if the DataFrame contains the required headers.
-
-        :param df: The DataFrame to check.
-        :return: True if the DataFrame contains all required headers, False otherwise.
-        """
-
-        headers = set(df.columns)
-        return self.__required_headers.issubset(headers)
-
-    @staticmethod
-    def __parse_dataframe(df: pd.DataFrame) -> list[Variation]:
-        """
-        Parses the DataFrame and converts it into a list of Variation objects.
-
-        :param df: The DataFrame to parse.
-        :return: A list of Variation objects.
-        """
-
+    def __parse_rows(self, rows: list[list[str]], col_spans: dict[str, tuple[int, int]]) -> list[Variation]:
         def fix_teacher_name(name: str) -> str:
             fixed = (name.split('-')[0]
                      .replace('_', ' ')
@@ -136,7 +209,6 @@ class OCRParser(PDFParser):
             """
             Replace specific characters in the second position.
             """
-
             if len(name) < 2:
                 return name
 
@@ -151,21 +223,24 @@ class OCRParser(PDFParser):
 
             return ''.join(chars)
 
-        variations = []
-        for _, row in df.iterrows():
+        variations: list[Variation] = []
+        for row in rows:
+            hour_raw = self.__get_cell(row, col_spans, 'ora')
             try:
-                hour = int(str(row['Ora']))
+                hour = int(hour_raw)
             except ValueError:
                 continue
 
+            notes = self.__get_cell(row, col_spans, 'note') or None
+
             variation = Variation(
                 hour=hour,
-                class_name=fix_class_name(str(row['Classe'])),
-                classroom=str(row['Aula']),
-                teacher=fix_teacher_name(str(row['Docente assente'])),
-                substitute_1=fix_teacher_name(str(row['Sostituto 1'])),
-                substitute_2=fix_teacher_name(str(row['Sostituto 2'])),
-                notes=str(row['Note']),
+                class_name=fix_class_name(self.__get_cell(row, col_spans, 'classe')),
+                classroom=self.__get_cell(row, col_spans, 'aula'),
+                teacher=fix_teacher_name(self.__get_cell(row, col_spans, 'docente assente')),
+                substitute_1=fix_teacher_name(self.__get_cell(row, col_spans, 'sostituto 1')),
+                substitute_2=fix_teacher_name(self.__get_cell(row, col_spans, 'sostituto 2')),
+                notes=notes,
                 ocr=True
             )
 

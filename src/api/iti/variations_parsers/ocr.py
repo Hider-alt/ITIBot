@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -192,7 +193,8 @@ class OCRParser(PDFParser):
 
     def __parse_rows(self, rows: list[list[str]], col_spans: dict[str, tuple[int, int]]) -> list[Variation]:
         def fix_teacher_name(name: str) -> str:
-            fixed = (name.split('-')[0]
+            cleaned = re.sub(r'\bpag\s*\d+\s*/\s*\d+\b', '', name, flags=re.IGNORECASE)
+            fixed = (cleaned.split('-')[0]
                      .replace('_', ' ')
                      .replace('一', '-')
                      .replace('.', '')
@@ -207,19 +209,23 @@ class OCRParser(PDFParser):
 
         def fix_class_name(name: str) -> str:
             """
-            Replace specific characters in the second position.
+            Normalize OCR confusions after the leading year digit (e.g. '51'/'5l' -> '5I',
+            without calling .upper() first which would turn '5l' into '5L').
             """
             if len(name) < 2:
                 return name
 
             replacements = {
-                '1': 'I'
+                '1': 'I',
+                'l': 'I',
+                '|': 'I',
+                '!': 'I',
             }
 
             chars = list(name)
-
-            if chars[1] in replacements:
-                chars[1] = replacements[chars[1]]
+            for i in range(1, len(chars)):
+                if chars[i] in replacements:
+                    chars[i] = replacements[chars[i]]
 
             return ''.join(chars)
 
